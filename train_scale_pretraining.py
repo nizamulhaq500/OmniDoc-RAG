@@ -1,215 +1,373 @@
 #!/usr/bin/env python3
-"""
-OmniDoc-RAG: Scaled Pretraining Engine for Multi-GPU / Cloud Accelerators (Kaggle/Colab).
+"""Scaled contrastive pretraining script for ScaledOmniDocDualEncoder.
 
-Features:
-- Pretrained Subword Text Encoder (BERT / ModernBERT) + 2D-RoPE + Perceiver Resampler (16x).
-- Symmetric Multi-Scale Patch-InfoNCE Objective with Late-Interaction MaxSim.
-- Mixed Precision (FP16 / BF16) with Dynamic GradScaler.
-- Gradient Accumulation for Effective Batch Size >= 32/64.
-- Cosine Annealing with Warmup Scheduler.
-- Periodic Retrieval Benchmarking (Recall@1, Recall@5, MRR).
+Trains the Conv2d patch projection, Perceiver Resampler (with optional 2D-RoPE),
+and a pretrained Hugging Face text encoder on DocVQA-style datasets using
+mixed precision, gradient accumulation, false-negative masking by doc_id, and
+periodic held-out validation.
 """
 
+import argparse
+import math
 import os
 import time
-import math
-import argparse
+from typing import Any, Dict, List, Optional, Tuple
+
 import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader
-from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 from datasets import load_dataset
 from PIL import Image
-from tqdm import tqdm
+from torch.utils.data import DataLoader, Dataset
+from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 
-from models.scaled_omni_encoder import ScaledOmniDocDualEncoder
 from data.pdf_processor import PDFProcessor
+from evaluate_benchmarks import compute_retrieval_metrics
+from models.scaled_omni_encoder import ScaledOmniDocDualEncoder
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description="Scaled OmniDoc-RAG Pretraining Engine")
-    parser.add_argument("--dataset_name", type=str, default="nielsr/docvqa_1200_examples", help="HuggingFace dataset identifier")
-    parser.add_argument("--batch_size", type=int, default=8, help="Per-device micro-batch size")
-    parser.add_argument("--grad_accum_steps", type=int, default=4, help="Gradient accumulation steps (effective batch = batch_size * grad_accum_steps)")
-    parser.add_argument("--epochs", type=int, default=5, help="Number of training epochs")
-    parser.add_argument("--lr", type=float, default=5e-5, help="Peak learning rate")
-    parser.add_argument("--weight_decay", type=float, default=0.01, help="Weight decay")
-    parser.add_argument("--embed_dim", type=int, default=768, help="Latent embedding dimension")
-    parser.add_argument("--num_latents", type=int, default=64, help="Number of Perceiver latent queries")
-    parser.add_argument("--patch_size", type=int, default=32, help="Vision patch size (32x32 = 1024 patches on 1024x1024)")
-    parser.add_argument("--max_samples", type=int, default=None, help="Optional maximum samples to train on")
-    parser.add_argument("--output_dir", type=str, default="checkpoints/scaled", help="Checkpoint output directory")
-    parser.add_argument("--eval_interval", type=int, default=100, help="Evaluate retrieval metrics every N steps")
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Scaled OmniDoc-RAG pretraining")
+    parser.add_argument("--dataset_name", type=str, default="nielsr/docvqa_1200_examples")
+    parser.add_argument("--text_backbone", type=str, default="bert-base-uncased")
+    parser.add_argument("--arch", type=str, default="resampler_v1", choices=["resampler_v1", "resampler_v2"])
+    parser.add_argument("--img_size", type=int, default=1024)
+    parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--grad_accum_steps", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--weight_decay", type=float, default=0.01)
+    parser.add_argument("--embed_dim", type=int, default=768)
+    parser.add_argument("--num_latents", type=int, default=64)
+    parser.add_argument("--patch_size", type=int, default=32)
+    parser.add_argument("--heads", type=int, default=8)
+    parser.add_argument("--head_dim", type=int, default=64)
+    parser.add_argument("--perceiver_depth", type=int, default=2)
+    parser.add_argument("--max_samples", type=int, default=None)
+    parser.add_argument("--val_samples", type=int, default=200)
+    parser.add_argument("--output_dir", type=str, default="checkpoints/scaled")
+    parser.add_argument("--eval_interval", type=int, default=500)
+    parser.add_argument("--save_interval", type=int, default=500)
+    parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
 
-class ScaledDocVQADataset(torch.utils.data.Dataset):
-    """Robust high-resolution document dataset loader."""
-    def __init__(self, hf_dataset, tokenizer, processor, max_length=64):
+def _extract_query(item: Dict[str, Any], qa_idx: int = -1) -> str:
+    if qa_idx >= 0 and isinstance(item.get("qa"), list):
+        return str(item["qa"][qa_idx].get("question", ""))
+    raw_query = item.get("question", item.get("query", ""))
+    if isinstance(raw_query, dict):
+        return str(raw_query.get("en", next(iter(raw_query.values()), "")))
+    if isinstance(raw_query, list):
+        return str(raw_query[0]) if raw_query else ""
+    return str(raw_query)
+
+
+class ScaledDocVQADataset(Dataset):
+    """Lazily indexes DocVQA rows (supporting nested 'qa' lists) from HF datasets."""
+
+    def __init__(
+        self,
+        hf_dataset: Any,
+        tokenizer: Any,
+        processor: PDFProcessor,
+        target_size: Tuple[int, int] = (1024, 1024),
+        max_length: int = 64,
+    ):
         self.dataset = hf_dataset
         self.tokenizer = tokenizer
         self.processor = processor
+        self.target_size = target_size
         self.max_length = max_length
 
-    def __len__(self):
-        return len(self.dataset)
+        self.index_map: List[Tuple[int, int]] = []
+        for i in range(len(hf_dataset)):
+            row = hf_dataset[i]
+            qa_list = row.get("qa") if isinstance(row, dict) else None
+            if isinstance(qa_list, list) and len(qa_list) > 0:
+                for qa_idx in range(len(qa_list)):
+                    self.index_map.append((i, qa_idx))
+            else:
+                self.index_map.append((i, -1))
 
-    def __getitem__(self, idx):
-        item = self.dataset[idx]
-        
-        # Image Handling
+    def __len__(self) -> int:
+        return len(self.index_map)
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        row_idx, qa_idx = self.index_map[idx]
+        item = self.dataset[row_idx]
+
         img = item.get("image")
-        if img is None or not isinstance(img, Image.Image):
-            img = Image.new("RGB", (1024, 1024), (255, 255, 255))
-        else:
-            img = img.convert("RGB")
-            
-        padded_img, _ = self.processor.preprocess_image(img, target_size=(1024, 1024))
+        if not isinstance(img, Image.Image):
+            raise ValueError(f"Sample {row_idx} does not contain a PIL Image (got {type(img)})")
+
+        padded_img, _ = self.processor.preprocess_image(img.convert("RGB"), target_size=self.target_size)
         image_tensor = self.processor.image_to_tensor(padded_img)
-        
-        # Query Handling (support string or multilingual dict)
-        raw_query = item.get("query", "")
-        if isinstance(raw_query, dict):
-            query_str = raw_query.get("en", next(iter(raw_query.values()), ""))
-        elif isinstance(raw_query, list):
-            query_str = raw_query[0] if raw_query else ""
-        else:
-            query_str = str(raw_query)
-            
+
+        query_str = _extract_query(item, qa_idx=qa_idx)
+        doc_id = str(item.get("docId", item.get("doc_id", item.get("id", row_idx))))
+
         tokenized = self.tokenizer(
             query_str,
             max_length=self.max_length,
             padding="max_length",
             truncation=True,
-            return_tensors="pt"
+            return_tensors="pt",
         )
-        
         return {
             "image": image_tensor,
             "input_ids": tokenized["input_ids"].squeeze(0),
             "attention_mask": tokenized["attention_mask"].squeeze(0),
-            "query_text": query_str
+            "doc_id": doc_id,
         }
 
 
-def main():
+@torch.no_grad()
+def evaluate_validation(
+    model: ScaledOmniDocDualEncoder,
+    val_loader: DataLoader,
+    device: str,
+) -> Dict[str, float]:
+    """Compute held-out Recall@1, Recall@5, Recall@10, MRR, and nDCG@10."""
+    was_training = model.training
+    model.eval()
+
+    doc_map: Dict[str, torch.Tensor] = {}
+    doc_ids_unique: List[str] = []
+    doc_id_to_idx: Dict[str, int] = {}
+    all_q: List[torch.Tensor] = []
+    all_m: List[torch.Tensor] = []
+    all_targets: List[int] = []
+
+    for batch in val_loader:
+        images = batch["image"].to(device, non_blocking=True)
+        input_ids = batch["input_ids"].to(device, non_blocking=True)
+        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+        batch_doc_ids = batch["doc_id"]
+
+        d_lat = model.encode_document(images).cpu()
+        q_emb = model.encode_query(input_ids, attention_mask=attention_mask).cpu()
+
+        for i, doc_id in enumerate(batch_doc_ids):
+            if doc_id not in doc_id_to_idx:
+                doc_id_to_idx[doc_id] = len(doc_ids_unique)
+                doc_ids_unique.append(doc_id)
+                doc_map[doc_id] = d_lat[i]
+            all_targets.append(doc_id_to_idx[doc_id])
+
+        all_q.append(q_emb)
+        all_m.append(attention_mask.cpu())
+
+    doc_tensor = torch.stack([doc_map[d] for d in doc_ids_unique], dim=0)
+    query_tensor = torch.cat(all_q, dim=0)
+    mask_tensor = torch.cat(all_m, dim=0)
+    target_tensor = torch.tensor(all_targets, dtype=torch.long)
+
+    metrics = compute_retrieval_metrics(
+        query_tensor,
+        doc_tensor,
+        query_masks=mask_tensor,
+        target_indices=target_tensor,
+        k_values=(1, 5, 10),
+    )
+
+    if was_training:
+        model.train()
+    return metrics
+
+
+def main() -> None:
     args = parse_args()
+    torch.manual_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    use_amp = device == "cuda"
+    amp_dtype = (
+        torch.bfloat16
+        if (use_amp and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
+    use_scaler = use_amp and amp_dtype == torch.float16
+
     os.makedirs(args.output_dir, exist_ok=True)
-    
-    print(f"=== OmniDoc-RAG Scaled Pretraining Engine ===")
-    print(f"Device: {device} | Precision: {'FP16 (GradScaler)' if device == 'cuda' else 'FP32'}")
-    print(f"Effective Batch Size: {args.batch_size * args.grad_accum_steps} (Micro: {args.batch_size} x Accum: {args.grad_accum_steps})")
-    
-    # 1. Load Pretrained Tokenizer & PDF Preprocessor
-    tokenizer = AutoTokenizer.from_pretrained("bert-base-uncased")
-    processor = PDFProcessor(default_dpi=150, target_size=(1024, 1024), normalize=True)
-    
-    # 2. Load Dataset from HuggingFace
-    print(f"Loading dataset: {args.dataset_name}...")
-    dataset = load_dataset(args.dataset_name, split="train")
-    if args.max_samples and len(dataset) > args.max_samples:
-        dataset = dataset.select(range(args.max_samples))
-        
-    print(f"✓ Loaded {len(dataset):,} training samples.")
-    train_dataset = ScaledDocVQADataset(dataset, tokenizer, processor)
+    target_size = (args.img_size, args.img_size)
+
+    print(
+        f"OmniDoc-RAG scaled pretraining | device={device} amp={amp_dtype if use_amp else 'fp32'} "
+        f"arch={args.arch} eff_batch={args.batch_size * args.grad_accum_steps}"
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(args.text_backbone)
+    processor = PDFProcessor(default_dpi=150, target_size=target_size, normalize=True)
+
+    raw_train = load_dataset(args.dataset_name, split="train")
+    if args.max_samples and len(raw_train) > args.max_samples:
+        raw_train = raw_train.select(range(args.max_samples))
+
+    # Build a held-out validation split from rows (avoids sharing document images across splits)
+    if args.val_samples > 0 and len(raw_train) > args.val_samples + args.batch_size:
+        split = raw_train.train_test_split(test_size=args.val_samples, seed=args.seed)
+        train_hf, val_hf = split["train"], split["test"]
+    else:
+        train_hf, val_hf = raw_train, None
+
+    train_dataset = ScaledDocVQADataset(train_hf, tokenizer, processor, target_size=target_size)
     train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=2 if device == "cuda" else 0,
-        pin_memory=True if device == "cuda" else False,
-        drop_last=True
+        pin_memory=(device == "cuda"),
+        drop_last=(len(train_dataset) >= args.batch_size),
     )
-    
-    # 3. Instantiate Scaled Dual-Encoder
+
+    val_loader: Optional[DataLoader] = None
+    if val_hf is not None:
+        val_dataset = ScaledDocVQADataset(val_hf, tokenizer, processor, target_size=target_size)
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=2 if device == "cuda" else 0,
+        )
+
     model = ScaledOmniDocDualEncoder(
-        text_backbone="bert-base-uncased",
+        text_backbone=args.text_backbone,
         embed_dim=args.embed_dim,
         patch_size=args.patch_size,
         num_latents=args.num_latents,
-        perceiver_depth=2,
-        heads=8,
-        head_dim=args.embed_dim // 8,
-        use_rope2d=True
+        perceiver_depth=args.perceiver_depth,
+        heads=args.heads,
+        head_dim=args.head_dim,
+        use_rope2d=True,
+        arch=args.arch,
     ).to(device)
-    
-    # 4. Optimizer & Scaled Cosine Scheduler
+
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=args.lr,
         weight_decay=args.weight_decay,
         betas=(0.9, 0.999),
-        eps=1e-8
+        eps=1e-8,
     )
-    
-    total_steps = (len(train_loader) // args.grad_accum_steps) * args.epochs
-    warmup_steps = int(0.10 * total_steps)
+
+    steps_per_epoch = max(1, math.ceil(len(train_loader) / args.grad_accum_steps))
+    total_steps = steps_per_epoch * args.epochs
+    warmup_steps = int(0.08 * total_steps)
     scheduler = get_cosine_schedule_with_warmup(
         optimizer,
         num_warmup_steps=warmup_steps,
-        num_training_steps=total_steps
+        num_training_steps=total_steps,
     )
-    scaler = torch.amp.GradScaler('cuda', enabled=(device == 'cuda'))
-    
-    print(f"✓ Total Optimization Steps: {total_steps:,} (Warmup: {warmup_steps:,} steps)")
-    
-    # 5. Training Loop
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+
+    print(
+        f"Train pairs: {len(train_dataset):,} | "
+        f"Val pairs: {len(val_loader.dataset) if val_loader else 0:,} | "
+        f"Total steps: {total_steps:,} (warmup={warmup_steps:,})"
+    )
+
     global_step = 0
-    best_loss = float("inf")
+    best_mrr = -1.0
     model.train()
-    
+
     for epoch in range(1, args.epochs + 1):
         epoch_loss = 0.0
+        accum_loss = 0.0
+        accum_count = 0
         start_time = time.time()
-        optimizer.zero_grad()
-        
+        optimizer.zero_grad(set_to_none=True)
+
         for step, batch in enumerate(train_loader):
             images = batch["image"].to(device, non_blocking=True)
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-            
-            with torch.amp.autocast('cuda', enabled=(device == 'cuda'), dtype=torch.float16):
-                loss, metrics = model(images, input_ids, attention_mask=attention_mask)
+            doc_ids = batch["doc_id"]
+
+            with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
+                loss, metrics = model(
+                    images, input_ids, attention_mask=attention_mask, doc_ids=doc_ids
+                )
                 loss_scaled = loss / args.grad_accum_steps
-                
+
             scaler.scale(loss_scaled).backward()
-            epoch_loss += loss.item()
-            
-            if (step + 1) % args.grad_accum_steps == 0:
-                scaler.unscale_(optimizer)
+            loss_val = loss.item()
+            epoch_loss += loss_val
+            accum_loss += loss_val
+            accum_count += 1
+
+            is_boundary = (step + 1) % args.grad_accum_steps == 0 or (step + 1) == len(train_loader)
+            if is_boundary:
+                if use_scaler:
+                    scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                scaler.step(optimizer)
-                scaler.update()
-                optimizer.zero_grad()
+                if use_scaler:
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
                 scheduler.step()
                 global_step += 1
-                
-                if global_step % 20 == 0 or global_step == 1:
-                    current_lr = scheduler.get_last_lr()[0]
-                    q2d = metrics.get("loss_q2d", 0.0).item()
-                    d2q = metrics.get("loss_d2q", 0.0).item()
-                    tau = metrics.get("temperature", 0.07).item()
-                    print(f"Epoch [{epoch}/{args.epochs}] | Step [{global_step}/{total_steps}] | Loss: {loss.item():.4f} | Q->D: {q2d:.4f} | D->Q: {d2q:.4f} | Tau: {tau:.4f} | LR: {current_lr:.2e}")
 
-        avg_loss = epoch_loss / len(train_loader)
-        epoch_time = time.time() - start_time
-        print(f"--- Epoch {epoch} finished in {epoch_time:.2f}s | Avg Loss: {avg_loss:.4f} ---")
-        
-        # Save Checkpoint
-        ckpt_path = os.path.join(args.output_dir, f"omnidoc_scaled_epoch_{epoch}.pt")
-        torch.save({
-            "epoch": epoch,
-            "global_step": global_step,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "args": vars(args),
-            "loss": avg_loss
-        }, ckpt_path)
-        print(f"✓ Saved Checkpoint: {ckpt_path}")
-        
-    print("\n🎉 Scaled Pretraining Complete!")
+                window_loss = accum_loss / max(1, accum_count)
+                accum_loss = 0.0
+                accum_count = 0
+
+                if global_step % 20 == 0 or global_step == 1:
+                    lr = scheduler.get_last_lr()[0]
+                    tau = metrics["temperature"].item()
+                    print(
+                        f"Epoch [{epoch}/{args.epochs}] Step [{global_step}/{total_steps}] | "
+                        f"loss={window_loss:.4f} tau={tau:.4f} lr={lr:.2e}"
+                    )
+
+                if val_loader is not None and global_step % args.eval_interval == 0:
+                    val_metrics = evaluate_validation(model, val_loader, device)
+                    print(f"Validation @ step {global_step}: {val_metrics}")
+                    if val_metrics["MRR"] > best_mrr:
+                        best_mrr = val_metrics["MRR"]
+                        best_path = os.path.join(args.output_dir, "omnidoc_scaled_best.pt")
+                        torch.save(
+                            {
+                                "epoch": epoch,
+                                "step": global_step,
+                                "model_state_dict": model.state_dict(),
+                                "args": vars(args),
+                                "loss": window_loss,
+                                "val_metrics": val_metrics,
+                            },
+                            best_path,
+                        )
+
+                if args.save_interval > 0 and global_step % args.save_interval == 0:
+                    ckpt_path = os.path.join(args.output_dir, f"omnidoc_step_{global_step}.pt")
+                    torch.save(
+                        {
+                            "epoch": epoch,
+                            "step": global_step,
+                            "model_state_dict": model.state_dict(),
+                            "optimizer_state_dict": optimizer.state_dict(),
+                            "args": vars(args),
+                            "loss": window_loss,
+                        },
+                        ckpt_path,
+                    )
+
+        avg_loss = epoch_loss / max(1, len(train_loader))
+        print(f"Epoch {epoch} finished in {time.time() - start_time:.1f}s | avg_loss={avg_loss:.4f}")
+
+        epoch_path = os.path.join(args.output_dir, f"omnidoc_scaled_epoch_{epoch}.pt")
+        torch.save(
+            {
+                "epoch": epoch,
+                "step": global_step,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "args": vars(args),
+                "loss": avg_loss,
+            },
+            epoch_path,
+        )
+
+    print("Scaled pretraining complete.")
 
 
 if __name__ == "__main__":

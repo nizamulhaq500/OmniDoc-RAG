@@ -1,55 +1,59 @@
-"""
-Unit tests for the evaluation and benchmarking suite (tests/test_evaluation.py).
-Verifies Recall@K, MRR, Exact Match, and Token F1 calculations on CPU in <0.1s.
-"""
+"""Unit tests for evaluate_benchmarks.py."""
 
-import pytest
 import torch
 
 from evaluate_benchmarks import (
     compute_retrieval_metrics,
     compute_vqa_f1_and_em,
-    generate_benchmark_summary
+    generate_benchmark_summary,
 )
 
 
 def test_retrieval_metrics_exact_recovery():
-    """Verify Recall@1 and MRR equal 100% when queries and docs are aligned."""
+    """Recall@1, nDCG@1, and MRR equal perfect scores when pairs align."""
     num_samples = 4
-    num_query_tokens = 5
-    num_doc_latents = 4
-    dim = 16
+    queries = torch.eye(num_samples, 16).unsqueeze(1).repeat(1, 5, 1)
+    docs = torch.eye(num_samples, 16).unsqueeze(1).repeat(1, 4, 1)
 
-    # Construct orthogonal / distinct queries and documents
-    queries = torch.eye(num_samples, dim).unsqueeze(1).repeat(1, num_query_tokens, 1)
-    docs = torch.eye(num_samples, dim).unsqueeze(1).repeat(1, num_doc_latents, 1)
-
-    metrics = compute_retrieval_metrics(queries, docs, k_values=(1, 2))
+    metrics = compute_retrieval_metrics(queries, docs, k_values=(1, 2), chunk_size=2)
 
     assert metrics["Recall@1"] == 100.0
     assert metrics["Recall@2"] == 100.0
+    assert metrics["nDCG@1"] == 1.0
+    assert metrics["nDCG@2"] == 1.0
+    assert metrics["MRR"] == 1.0
+
+
+def test_retrieval_metrics_shared_target_indices():
+    """Multiple queries can map to the same document index."""
+    docs = torch.eye(3, 8).unsqueeze(1).repeat(1, 2, 1)
+    queries = torch.stack([docs[0], docs[0], docs[2], docs[1]], dim=0)
+    targets = torch.tensor([0, 0, 2, 1], dtype=torch.long)
+
+    metrics = compute_retrieval_metrics(queries, docs, target_indices=targets, k_values=(1, 3))
+    assert metrics["Recall@1"] == 100.0
     assert metrics["MRR"] == 1.0
 
 
 def test_vqa_exact_match_and_token_f1():
-    """Verify token F1 and Exact Match on sample QA predictions."""
+    """Bag-of-words Token F1 counts token multiplicities accurately."""
     preds = ["net revenue is $14.2M", "table 3", "April 1998", "wrong answer"]
     gts = ["net revenue is $14.2M", "table 3", "April 1998", "correct answer"]
-
     results = compute_vqa_f1_and_em(preds, gts)
 
-    # 3 out of 4 are exact matches -> EM = 75.0%
     assert results["ExactMatch"] == 75.0
     assert results["TokenF1"] > 70.0
 
+    # Duplicate word check: Counter intersection gives 1 match out of 4 pred / 1 gt -> F1 = 0.40
+    dup = compute_vqa_f1_and_em(["10 10 10 10"], ["10"])
+    assert dup["TokenF1"] == 40.0
+
 
 def test_benchmark_summary_generation():
-    """Verify benchmark summary report string formatting."""
-    omni = {"Recall@1": "72.40%", "Recall@5": "91.20%", "MRR": "0.8120", "ExactMatch": "65.10%", "TokenF1": "81.00%"}
-    ocr = {"Recall@1": "14.20%", "Recall@5": "38.60%", "MRR": "0.2240", "ExactMatch": "21.50%", "TokenF1": "34.80%"}
+    omni = {"Recall@1": "11.2%", "Recall@5": "27.5%", "MRR": "0.1746"}
+    base = {"Recall@1": "0.5%", "Recall@5": "2.5%", "MRR": "0.0294"}
+    report = generate_benchmark_summary(omni, base, baseline_label="Random / Early")
 
-    report = generate_benchmark_summary(omni, ocr)
-
-    assert "OmniDoc-RAG vs. Traditional OCR RAG" in report
-    assert "72.40%" in report
-    assert "Zero OCR Loss" in report
+    assert "OmniDoc-RAG Evaluation Summary" in report
+    assert "0.1746" in report
+    assert "n/a" in report
